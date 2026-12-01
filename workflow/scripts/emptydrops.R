@@ -52,7 +52,9 @@ if (!inherits(cm, "dgCMatrix")) {
     cm <- as(cm, "dgCMatrix")
 }
 matrix_barcodes <- colnames(droputil_filtered)
-matrix_features <- rownames(droputil_filtered)
+# The raw matrix's features, for features.tsv below: gene IDs (column 1) and names (column 2).
+matrix_feature_ids <- as.character(rowData(droputil_filtered)$ID)
+matrix_feature_names <- as.character(rowData(droputil_filtered)$Symbol)
 mt_feature_ids <- NULL
 if (!is.null(opts$mt_genes)) {
     # The raw features' IDs, one per row of the object below (as.Seurat keeps the rows and their order).
@@ -91,10 +93,12 @@ writeMM(cm, file.path(matrix_outdir, "matrix.mtx"))
 # 2. Write barcodes
 writeLines(matrix_barcodes, file.path(matrix_outdir, "barcodes.tsv"))
 
-# 3. Write features
+# 3. Write features as the raw matrix lists them: gene ID in column 1, gene name in column 2. Read10X, which reads
+# this matrix in the SoupX and decontX steps, names the rows by column 2 made unique, as the raw matrix's rows
+# and this script's Seurat object (make.unique of the Symbol) are named.
 feature_df <- data.frame(
-    id   = matrix_features,
-    name = matrix_features,
+    id   = matrix_feature_ids,
+    name = matrix_feature_names,
     feature_type = "Gene Expression"
 )
 write.table(

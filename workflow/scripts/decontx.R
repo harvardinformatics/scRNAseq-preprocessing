@@ -60,8 +60,8 @@ gc()
 # resolves to the empty droplets.
 raw_matrix <- Seurat::Read10X(raw)
 if (!is.null(opts$mt_genes)) {
-  # The mt_genes list is mapped through the raw matrix's features (the emptyDrops filtered matrix has no gene
-  # IDs of its own), which name the decontaminated rows only if both matrices list the same features in order.
+  # The mt_genes list is mapped through the raw matrix's features, as in soupx.R, which name the decontaminated
+  # rows only if both matrices list the same features in order.
   require_same_features(rownames(filtered_matrix), rownames(raw_matrix), opts, context = "decontx",
                         what = paste("the filtered matrix", filtered, "and the raw matrix", raw,
                                      "do not list the same features in the same order"))

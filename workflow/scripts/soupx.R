@@ -67,7 +67,7 @@ gc()
 # the features matching "(?i)^mt-", which finds mitochondrial genes in few species; SCTransform regresses out
 # only --vars-to-regress (none by default). See regression_utils.R. The list is mapped through the raw matrix's
 # features, which name these rows: SoupChannel() requires the raw and filtered matrices to list the same
-# features in the same order, and the emptyDrops filtered matrix has no gene IDs of its own.
+# features in the same order (the CellRanger and emptyDrops filtered matrices list the raw matrix's features).
 mt_features <- NULL
 if (!is.null(opts$mt_genes)) {
   mt_features <- map_mt_genes(opts, read_feature_ids(raw), seurat_soupx, context = "soupx")

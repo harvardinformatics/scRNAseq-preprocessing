@@ -96,6 +96,8 @@ Every step that builds or filters an object ends by running `SCTransform` on the
 | Markers (`FindMarkers`) | The `SCT` assay's data: `SCTransform`'s corrected counts, log-normalised. |
 | Downsampling | The RNA counts, transformed again with `SCTransform` in every replicate. |
 
+The emptyDrops step also writes the cells it calls as a 10x matrix, `results/emptydrops/{sample}_emptydrops_filtered_matrix/`, from which its SoupX and decontX arms start. Its `features.tsv.gz` lists the raw matrix's gene IDs in column 1 and gene names in column 2, as Cell Ranger's matrices do.
+
 ## Workflow modes
 
 The main Snakemake entrypoint supports three `workflow_mode` values in `config/config.yaml` or via `--config`:
