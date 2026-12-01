@@ -35,6 +35,10 @@ write_cluster_metadata <- function(seurat_obj, nclusters_output, cluster_ids_out
 
 seurat <- readRDS(seurat)
 
+# DoubletFinder reads the raw RNA counts itself, whatever the object's default assay (SCT, which the input's
+# SCTransform set): paramSweep() and doubletFinder() (2.0.6) take LayerData(seu, assay = "RNA", layer = "counts"),
+# add artificial doublets (the mean of two random cells' counts) and, with sct = TRUE, run their own SCTransform
+# and PCA on those merged counts. Of the input's SCT-based results only seurat_clusters is used (modelHomotypic).
 set.seed(WORKFLOW_SEED)
 sweep.res.list <- paramSweep(seurat, PCs = 1:10, sct = TRUE)
 sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE)

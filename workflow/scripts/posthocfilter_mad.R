@@ -26,7 +26,10 @@ write_cluster_metadata <- function(seurat_obj, nclusters_output, cluster_ids_out
 }
 
 seurat <- readRDS(seurat)
-sce <-as.SingleCellExperiment(seurat)
+# The outliers are cells with few RNA counts or few detected genes, so the QC metrics are computed on the raw
+# RNA counts. The input's default assay is SCT, and as.SingleCellExperiment() makes the default assay the main
+# experiment: without assay = "RNA", perCellQCMetrics() would measure SCTransform's corrected counts.
+sce <- as.SingleCellExperiment(seurat, assay = "RNA")
 # No high-mitochondrial criterion: mitochondrial genes are recognisable by name in few species.
 qc <- perCellQCMetrics(sce)
 low_umi     <- isOutlier(qc$sum, nmads = 3, type = "lower")

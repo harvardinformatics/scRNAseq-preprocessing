@@ -81,7 +81,10 @@ stop_unless_scdblfinder_trained <- function(calls) {
 }
 
 seurat <- readRDS(seurat)
-sce <- as.SingleCellExperiment(seurat)
+# scDblFinder is given the raw RNA counts, from which it makes its artificial doublets (pairs of cells' counts
+# combined). The input's default assay is SCT (its SCTransform set it), and as.SingleCellExperiment() makes the
+# default assay the main experiment, so without assay = "RNA" counts(sce) would be SCTransform's corrected counts.
+sce <- as.SingleCellExperiment(seurat, assay = "RNA")
 training_calls <- watch_scdblfinder_training()
 set.seed(WORKFLOW_SEED)
 sce <- scDblFinder(sce, BPPARAM = BiocParallel::SerialParam())

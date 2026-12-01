@@ -8,6 +8,10 @@ options); the other CellRanger objects and the later steps run their scripts dir
 workflow does. tests/check_percent_mt.R recomputes percent.mt independently and checks the regression. The
 doubletfinder.R cases need an Rscript with DoubletFinder (first on PATH, or in .snakemake/conda once the
 workflow's install_doubletfinder rule has installed it there) and are skipped without one.
+
+The same inputs, which default to their SCT assay as every saved object does, check that the steps that hand a tool
+counts measure the RNA counts: the MAD filter's outlier criteria here, and statically that the scDblFinder and MAD
+filter scripts convert the RNA assay and that the marker step names the SCT assay.
 """
 
 import gzip
@@ -45,6 +49,44 @@ x$percent.mt <- if (is.null(listed)) {
   PercentageFeatureSet(x, features = intersect(listed, rownames(x[["SCT"]])), assay = "SCT")
 }
 saveRDS(x, args[2])
+"""
+# Sets the SCT counts of the first N cells to zero, leaving their RNA counts as they are: a filter that measured
+# the SCT counts would find them low outliers, one that measures the RNA counts would not.
+ZERO_SCT_COUNTS = """\
+suppressPackageStartupMessages(library(Seurat))
+args <- commandArgs(trailingOnly = TRUE)
+x <- readRDS(args[1])
+cells <- colnames(x)[seq_len(as.integer(args[3]))]
+sct <- LayerData(x, assay = "SCT", layer = "counts")
+sct[, cells] <- 0
+x <- SetAssayData(x, assay = "SCT", layer = "counts", new.data = Matrix::drop0(sct))
+saveRDS(x, args[2])
+writeLines(cells, args[4])
+"""
+# Checks the cells the MAD filter kept: those that are not low outliers (3 MADs) in their RNA counts' total or
+# detected genes, computed here from the input's RNA counts; the input's SCT counts must flag the zeroed cells.
+CHECK_MAD_FILTER = """\
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(scuttle)
+})
+args <- commandArgs(trailingOnly = TRUE)
+input <- readRDS(args[1])
+filtered <- readRDS(args[2])
+zeroed <- readLines(args[3])
+kept_by <- function(counts) {
+  low <- isOutlier(Matrix::colSums(counts), nmads = 3, type = "lower") |
+    isOutlier(Matrix::colSums(counts > 0), nmads = 3, type = "lower")
+  colnames(counts)[!low]
+}
+on_rna <- kept_by(LayerData(input, assay = "RNA", layer = "counts"))
+on_sct <- kept_by(LayerData(input, assay = "SCT", layer = "counts"))
+if (any(zeroed %in% on_sct)) stop("the SCT counts do not flag the zeroed cells, so the check cannot tell the assays apart")
+if (!identical(colnames(filtered), on_rna)) {
+  stop(sprintf("kept %d cells; the RNA counts keep %d, the SCT counts %d", ncol(filtered), length(on_rna), length(on_sct)))
+}
+cat(sprintf("kept the %d of %d cells the RNA counts keep (the SCT counts would keep %d)\\n", length(on_rna), ncol(input),
+            length(on_sct)))
 """
 
 
@@ -294,6 +336,27 @@ def test_only_add_percent_mt_computes_percent_mt_and_on_the_rna_assay():
     assert calls, "add_percent_mt() does not call PercentageFeatureSet()"
 
 
+def test_tools_are_given_the_assay_they_need():
+    # Every saved object defaults to its SCT assay, and as.SingleCellExperiment() makes the default assay the main
+    # experiment: the steps that hand a tool counts through it (scDblFinder, the MAD filter's QC metrics) must name
+    # the RNA assay. The marker step tests the SCT assay's data, and names it too.
+    scripts = REPO_ROOT / "workflow" / "scripts"
+    required = {"as.SingleCellExperiment": ("assay", "RNA"), "FindMarkers": ("assay", "SCT")}
+    callers = {name: set() for name in required}
+    for path in sorted(scripts.rglob("*.R")):
+        code = strip_r_comments(path.read_text())
+        for name, (argument, value) in required.items():
+            for call in re.finditer(rf"\b{re.escape(name)}\s*\(", code):
+                site = f"{path.relative_to(REPO_ROOT)}:{code.count(chr(10), 0, call.start()) + 1}"
+                arguments = code[call.end() - 1:closing_index(code, call.end() - 1)]
+                assert re.search(rf'\b{argument}\s*=\s*"{value}"', arguments), (
+                    f'{site}: {name}{arguments} lacks {argument} = "{value}"'
+                )
+                callers[name].add(path.name)
+    assert {"scdblfinder.R", "posthocfilter_mad.R"} <= callers["as.SingleCellExperiment"]
+    assert "find_markers.R" in callers["FindMarkers"]
+
+
 def test_rule_maps_the_list_and_regresses_percent_mt(regressed_build):
     log = regressed_build["log"]
     assert "tenx2seuratrds (sample test): 2 of 7 mt_genes IDs are not in column 1 of" in log
@@ -370,6 +433,33 @@ def test_threshold_filter_recomputes_percent_mt_on_the_rna_counts(regressed_buil
     )
     assert result.returncode == 0, output_of(result)
     check(regressed_build, "carried", filtered, sct_based, "none")
+
+
+def test_mad_filter_measures_the_rna_counts(regressed_build, doublet_step):
+    # The input defaults to its SCT assay. Its outlier criteria (total counts, detected genes) must be measured on
+    # the RNA counts: three cells whose SCT counts are zeroed, RNA counts untouched, must not be discarded for it.
+    # Its percent.mt is computed on the RNA counts too, from the features the upstream object records.
+    tmp = regressed_build["tmp"]
+    singlets = doublet_step("scdblfinder.R", "list", None)
+    assert singlets["result"].returncode == 0, output_of(singlets["result"])
+    zero_sct = tmp / "zero_sct_counts.R"
+    zero_sct.write_text(ZERO_SCT_COUNTS)
+    zeroed_input = tmp / "scdblfinder_list_zeroed_sct.rds"
+    zeroed_cells = tmp / "zeroed_sct_cells.txt"
+    result = run([regressed_build["rscript"], zero_sct, singlets["rds"], zeroed_input, "3", zeroed_cells])
+    assert result.returncode == 0, output_of(result)
+
+    filtered = tmp / "posthocfilter_mad_list.rds"
+    result = run_script(
+        regressed_build, "posthocfilter_mad.R", zeroed_input, filtered, tmp / "pm_n.txt", tmp / "pm_ids.txt",
+        "--vars-to-regress=", "--sample=test",
+    )
+    assert result.returncode == 0, output_of(result)
+    check_mad = tmp / "check_mad_filter.R"
+    check_mad.write_text(CHECK_MAD_FILTER)
+    result = run([regressed_build["rscript"], check_mad, zeroed_input, filtered, zeroed_cells])
+    assert result.returncode == 0, output_of(result)
+    check(regressed_build, "carried", filtered, singlets["rds"], "none")
 
 
 def test_threshold_filter_and_downsampling_regress_an_rna_percent_mt(regressed_build, doublet_step):

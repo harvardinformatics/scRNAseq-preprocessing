@@ -82,6 +82,20 @@ vars_to_regress: ["percent.mt"]
 
 A list is mapped to the row names of each object that is built from the sample's features (the CellRanger, emptyDrops, CellBender, SoupX and decontX steps), and the object records the names in `misc$percent_mt_features`. The doublet-removal, post-hoc filtering and downsampling steps start from such an object and use the names it records to recompute `percent.mt` on its RNA counts (downsampling only when it regresses `percent.mt` out). Changing a sample's list, or `vars_to_regress`, makes Snakemake rerun the steps that use it.
 
+### Which data each step reads
+
+Every step that builds or filters an object ends by running `SCTransform` on the object's RNA counts, which adds an `SCT` assay and makes it the default; PCA, UMAP, the neighbour graph and the clusters (`seurat_clusters`) are computed on `SCT`. The CellRanger, emptyDrops and CellBender steps build their objects from the sample's 10x matrices or from CellBender's output. The steps that start from a saved object find `SCT` as its default assay, so each of them names the data its tool needs:
+
+| Step | What its tool reads |
+|------|---------------------|
+| SoupX, decontX | The filtered (CellRanger or emptyDrops) and raw 10x matrices; from the cell-calling object, only its clusters and, for SoupX, its UMAP. |
+| scDblFinder | The RNA counts. |
+| DoubletFinder | The RNA counts, which DoubletFinder reads itself whatever the default assay; it adds its artificial doublets to them and runs its own `SCTransform`. |
+| Threshold filter | `nFeature_RNA` and `nCount_RNA`. |
+| MAD filter | Each cell's total RNA counts and detected genes. |
+| Markers (`FindMarkers`) | The `SCT` assay's data: `SCTransform`'s corrected counts, log-normalised. |
+| Downsampling | The RNA counts, transformed again with `SCTransform` in every replicate. |
+
 ## Workflow modes
 
 The main Snakemake entrypoint supports three `workflow_mode` values in `config/config.yaml` or via `--config`:
