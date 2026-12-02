@@ -10,7 +10,9 @@ if (is.na(numeric_tolerance) || length(numeric_tolerance) != 1 || numeric_tolera
   stop("SEURAT_METADATA_NUMERIC_TOLERANCE must be a non-negative number", call. = FALSE)
 }
 
-neighborhood_purity_tolerance <- as.numeric(Sys.getenv("SEURAT_METADATA_NEIGHBORHOOD_PURITY_TOLERANCE", "0.025"))
+# neighborhood_purity (bluster::neighborPurity, about 50 weighted neighbours) moves by about 0.02 or more when one
+# neighbour at a cluster's edge changes, as it can between machines (OpenBLAS kernels); see tests/README.md.
+neighborhood_purity_tolerance <- as.numeric(Sys.getenv("SEURAT_METADATA_NEIGHBORHOOD_PURITY_TOLERANCE", "0.05"))
 if (is.na(neighborhood_purity_tolerance) || length(neighborhood_purity_tolerance) != 1 || neighborhood_purity_tolerance < 0) {
   stop("SEURAT_METADATA_NEIGHBORHOOD_PURITY_TOLERANCE must be a non-negative number", call. = FALSE)
 }
