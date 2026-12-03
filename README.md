@@ -23,12 +23,13 @@ Both the filtered and the raw (unfiltered) matrices are required: the raw matrix
 
 ### Sample sheet
 
-Samples are declared in a **tab-separated** sample sheet with two required columns, one row per sample:
+Samples are declared in a **tab-separated** sample sheet with two required columns and one optional column, one row per sample:
 
 | Column | Description |
 |--------|-------------|
 | `sampleid` | Unique identifier for the sample; used to name that sample's output files. |
 | `tenx_datadir` | Path to the sample's Cell Ranger–style data directory (absolute, or relative to the working directory). |
+| `mt_genes` | Optional. Path to a plain-text file of the sample's mitochondrial gene IDs, one per line (absolute, or relative to the working directory). Leave it blank, or leave the column out, to find mitochondrial genes by name. See [Mitochondrial genes and regression](#mitochondrial-genes-and-regression). |
 
 For example (`samplesheet.tsv`):
 
@@ -38,7 +39,7 @@ neuron_10k_v3	/data/neuron_10k_v3/outs
 L8TX_181211_01_G12	/data/L8TX_181211_01_G12/outs
 ```
 
-Tell the workflow where the sample sheet is with the `sampleTable` key in `config/config.yaml` (default `samplesheet.tsv`), or override it on the command line with `--config sampleTable=/path/to/samplesheet.tsv`. The sample sheet is validated before the run starts: missing columns, blank or duplicate `sampleid` values, and `tenx_datadir` paths that do not exist or are missing any of the required matrices above all fail fast with an explanatory error.
+Tell the workflow where the sample sheet is with the `sampleTable` key in `config/config.yaml` (default `samplesheet.tsv`), or override it on the command line with `--config sampleTable=/path/to/samplesheet.tsv`. The sample sheet is validated before the run starts: missing columns, blank or duplicate `sampleid` values, `tenx_datadir` paths that do not exist or are missing any of the required matrices above, and `mt_genes` files that do not exist, list no gene ID or name none of the sample's features all fail fast with an explanatory error.
 
 ### Running the workflow
 
@@ -52,9 +53,50 @@ snakemake \
     --cores 8
 ```
 
-`--use-conda` is required: each rule provisions its own pinned conda environment from `workflow/envs/`. Any config value can be overridden without editing the file, e.g. `--config workflow_mode=preprocess sampleTable=samplesheet.tsv`.
+`--use-conda` is required: every R rule runs in one pinned conda environment, `workflow/envs/scrnaseq_r.yml` (built from its lock file `scrnaseq_r.linux-64.pin.txt`), so all methods share the same R and package versions; CellBender runs in its digest-pinned container. Any config value can be overridden without editing the file, e.g. `--config workflow_mode=preprocess sampleTable=samplesheet.tsv`.
 
 On an HPC cluster, add a Snakemake profile so jobs are submitted to the scheduler instead of run locally — for example `--workflow-profile profiles/slurm --profile cannon` for the bundled SLURM / Harvard Cannon profiles. See `scrnaseq_preprocess_slurmrunner.sh` for a complete SLURM submission example.
+
+### CellBender cell calls without background removal
+
+CellBender calls cells and removes ambient RNA in one model, so the `cellbender_fromraw` objects carry the effects of both. With `cellbender_cell_calls: true` (requires `cellbender_fromraw`), the workflow also subsets the raw matrix to the barcodes CellBender called as cells (those in its `*_filtered.h5`), keeping their raw counts (`results/cellbendercells/{sample}_cellbendercells_filtered_matrix/`), and builds that matrix with the CellRanger rule's own script into `results/cellbendercells/filtered_seurat_cellbendercells_{sample}.rds`. Its markers and downsampling stability follow as for every other object. It compares directly with the CellRanger (`seurat_filtered/filtered_seurat_tenx_{sample}`) and emptyDrops (`emptydrops/filtered_seurat_emptydrops_{sample}`) cell-calling objects, and is not carried into decontamination, doublet removal or post-hoc filtering.
+
+### Mitochondrial genes and regression
+
+Every Seurat object carries `percent.mt` as cell metadata: the percentage of a cell's RNA counts (`nCount_RNA`) that come from mitochondrial genes. Each step computes it on the RNA counts, never on the `SCT` assay, even where its input defaults to that assay (the doublet-removal steps). No cell is filtered on it. Two options set how its genes are found and whether it, or another cell variable, is regressed out:
+
+- **Which genes are mitochondrial (`mt_genes`, per sample).** By default `percent.mt` counts the genes whose names (column 2 of `features.tsv.gz`) start with `mt-` in any case, the pattern `"(?i)^mt-"`. Many annotations name their mitochondrial genes otherwise (`ND1`, `COX1`, ...) or give them no recognisable name, and then `percent.mt` is 0 in every cell. For such a sample, list its mitochondrial gene IDs in a file, one per line, and give the file's path in the sample sheet's `mt_genes` column. The IDs are matched against column 1 of the sample's `features.tsv.gz` (with Cell Ranger, the reference GTF's `gene_id`); blank lines and lines starting with `#` are ignored. Listed IDs that are not features are reported and skipped, and a list that names none of the sample's features stops the run. Samples without a list keep the pattern.
+- **What is regressed out (`vars_to_regress`, in `config/config.yaml`).** The cell metadata columns that every `SCTransform` call regresses out of its residuals, as Seurat's `vars.to.regress`: any of `percent.mt`, `nCount_RNA` and `nFeature_RNA`. The default, `[]`, regresses nothing. It applies to every step that runs `SCTransform`, each downsampling replicate included; DoubletFinder's own internal `SCTransform` runs are not affected. With `percent.mt` in the list, every sample needs at least one mitochondrial feature, by the pattern or its list: a sample with none stops the run before any job starts, and its jobs fail if they run anyway.
+
+For example, to regress out `percent.mt` in a run that mixes a mouse sample, whose mitochondrial genes the pattern finds, with a rice sample, whose mitochondrial genes are listed by ID:
+
+```
+sampleid	tenx_datadir	mt_genes
+neuron_10k_v3	/data/neuron_10k_v3/outs
+sc_108	/data/osativa_sc108/outs	mt_genes/osativa_mt_gene_ids.txt
+```
+
+```yaml
+vars_to_regress: ["percent.mt"]
+```
+
+A list is mapped to the row names of each object that is built from the sample's features (the CellRanger, emptyDrops, CellBender, SoupX and decontX steps), and the object records the names in `misc$percent_mt_features`. The doublet-removal, post-hoc filtering and downsampling steps start from such an object and use the names it records to recompute `percent.mt` on its RNA counts (downsampling only when it regresses `percent.mt` out). Changing a sample's list, or `vars_to_regress`, makes Snakemake rerun the steps that use it.
+
+### Which data each step reads
+
+Every step that builds or filters an object ends by running `SCTransform` on the object's RNA counts, which adds an `SCT` assay and makes it the default; PCA, UMAP, the neighbour graph and the clusters (`seurat_clusters`) are computed on `SCT`. The CellRanger, emptyDrops and CellBender steps build their objects from the sample's 10x matrices or from CellBender's output. The steps that start from a saved object find `SCT` as its default assay, so each of them names the data its tool needs:
+
+| Step | What its tool reads |
+|------|---------------------|
+| SoupX, decontX | The filtered (CellRanger or emptyDrops) and raw 10x matrices; from the cell-calling object, only its clusters and, for SoupX, its UMAP. |
+| scDblFinder | The RNA counts. |
+| DoubletFinder | The RNA counts, which DoubletFinder reads itself whatever the default assay; it adds its artificial doublets to them and runs its own `SCTransform`. |
+| Threshold filter | `nFeature_RNA` and `nCount_RNA`. |
+| MAD filter | Each cell's total RNA counts and detected genes. |
+| Markers (`FindMarkers`) | The `SCT` assay's data: `SCTransform`'s corrected counts, log-normalised. |
+| Downsampling | The RNA counts, transformed again with `SCTransform` in every replicate. |
+
+The emptyDrops step also writes the cells it calls as a 10x matrix, `results/emptydrops/{sample}_emptydrops_filtered_matrix/`, from which its SoupX and decontX arms start. Its `features.tsv.gz` lists the raw matrix's gene IDs in column 1 and gene names in column 2, as Cell Ranger's matrices do.
 
 ## Workflow modes
 

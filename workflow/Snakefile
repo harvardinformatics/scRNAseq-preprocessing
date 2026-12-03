@@ -15,9 +15,12 @@ RESULTS_DIR = config.get("resultsDir", "results").rstrip("/")
 WORKFLOW_SEED = int(config.get("workflow_seed", config.get("workflowSeed", 12345)))
 config.setdefault("min_nfeature", 1)
 config.setdefault("min_ncount", 1)
-config.setdefault("max_mtdna", 100)
 
 EXCLUDED_SAMPLES = validated_config["excluded_samples"]
+# Cell metadata columns every SCTransform call regresses out ([] by default: none), passed to the scripts as
+# --vars-to-regress=A,B (empty for none).
+VARS_TO_REGRESS = validated_config["vars_to_regress"]
+VARS_TO_REGRESS_ARG = ",".join(VARS_TO_REGRESS)
 PREFLIGHT_MIN_CELLS = validated_config["preflight_min_cells"]
 PREFLIGHT_MODE = validated_config["preflight_mode"]
 if RUN_PREPROCESS:
@@ -89,8 +92,22 @@ if RUN_PREPROCESS:
                 + "\n  - ".join(cb_errors)
                 + "\nFix the raw inputs or add these samples to excluded_samples."
             )
+
+    # Mitochondrial genes (reads only each sample's features file, and only for samples with an mt_genes list
+    # or when percent.mt is regressed out): an mt_genes list must name at least one of the sample's features
+    # (the IDs it names that are not features are reported and skipped), and regressing percent.mt needs a
+    # mitochondrial feature in every sample, from its list or by the "(?i)^mt-" pattern. The R scripts check
+    # the same at run time.
+    if SAMPLES:
+        mt_errors, mt_warnings = mt_gene_checks(sampleinfo, VARS_TO_REGRESS)
+        for message in mt_warnings:
+            print(f"[mt_genes] WARNING: {message}", file=sys.stderr)
+        if mt_errors:
+            raise ValueError(
+                "[mt_genes] mitochondrial-gene problem(s):\n  - " + "\n  - ".join(mt_errors)
+            )
 else:
-    sampleinfo = pd.DataFrame({"sampleid": [], "tenx_datadir": []})
+    sampleinfo = pd.DataFrame({"sampleid": [], "tenx_datadir": [], "mt_genes": []})
     SAMPLES = []
 
 with open("profiles/slurm/config.yaml") as f:
@@ -102,6 +119,7 @@ EMPTYDROP_METHODS = validated_config["emptydrop_methods"]
 POSTHOC_METHODS = validated_config["posthoc_methods"]
 CELLBENDER_LEARNING_RATE = validated_config["cellbender_learning_rate"]
 CELLBENDER_ADAPTIVE = validated_config["cellbender_adaptive_rerun"]
+CELLBENDER_CELL_CALLS = validated_config["cellbender_cell_calls"]
 DOWNSAMPLE_RESULTS_DIR = config.get("downsampleResultsDir", f"{RESULTS_DIR}/downsampling").rstrip("/")
 DOWNSAMPLE_SEURAT_OBJECT_DIR = config.get(
     "downsampleSeuratObjectDir",
@@ -116,6 +134,14 @@ TENX_PREFIXES = (
 EMPTYDROPS_PREFIXES = (
     expand("emptydrops/filtered_seurat_emptydrops_{sample}", sample=SAMPLES)
     if RUN_PREPROCESS and "emptydrops" in EMPTYDROP_METHODS
+    else []
+)
+# CellBender's cell calls on the raw counts (no background removal): a third cell-calling-stage
+# object beside tenx and emptydrops. It is not carried into decontamination, doublet removal or
+# post-hoc filtering.
+CELLBENDERCELLS_PREFIXES = (
+    expand("cellbendercells/filtered_seurat_cellbendercells_{sample}", sample=SAMPLES)
+    if RUN_PREPROCESS and CELLBENDER_CELL_CALLS
     else []
 )
 SOUPX_PREFIXES = (
@@ -172,15 +198,53 @@ CELLBENDER_POSTHOC_PREFIXES = (
     if RUN_PREPROCESS and "cellbender_fromraw" in DECON_METHODS
     else []
 )
+DECONTX_METHODS = [m for m in ("decontx_raw",) if m in DECON_METHODS]
+DECONTX_PREFIXES = (
+    expand(
+        "{decon_method}/seurat_{decon_method}_{empty_method}_{sample}",
+        decon_method=DECONTX_METHODS,
+        empty_method=EMPTYDROP_METHODS,
+        sample=SAMPLES,
+    )
+    if RUN_PREPROCESS and DECONTX_METHODS
+    else []
+)
+DECONTX_DOUBLET_PREFIXES = (
+    expand(
+        "{doublet_method}/seurat_{doublet_method}_{decon_method}_{empty_method}_{sample}",
+        doublet_method=DOUBLET_METHODS,
+        decon_method=DECONTX_METHODS,
+        empty_method=EMPTYDROP_METHODS,
+        sample=SAMPLES,
+    )
+    if RUN_PREPROCESS and DECONTX_METHODS
+    else []
+)
+DECONTX_POSTHOC_PREFIXES = (
+    expand(
+        "posthocfilter/seurat_posthocfilt_{posthoc_method}_{doublet_method}_{decon_method}_{empty_method}_{sample}",
+        posthoc_method=POSTHOC_METHODS,
+        doublet_method=DOUBLET_METHODS,
+        decon_method=DECONTX_METHODS,
+        empty_method=EMPTYDROP_METHODS,
+        sample=SAMPLES,
+    )
+    if RUN_PREPROCESS and DECONTX_METHODS
+    else []
+)
 PREPROCESS_PREFIXES = (
     TENX_PREFIXES
     + EMPTYDROPS_PREFIXES
+    + CELLBENDERCELLS_PREFIXES
     + SOUPX_PREFIXES
     + CELLBENDER_PREFIXES
+    + DECONTX_PREFIXES
     + SOUPX_DOUBLET_PREFIXES
     + CELLBENDER_DOUBLET_PREFIXES
+    + DECONTX_DOUBLET_PREFIXES
     + SOUPX_POSTHOC_PREFIXES
     + CELLBENDER_POSTHOC_PREFIXES
+    + DECONTX_POSTHOC_PREFIXES
 )
 PREPROCESS_MARKER_TARGETS = marker_targets(PREPROCESS_PREFIXES)
 PREPROCESS_SEURAT_TARGETS = rds_targets(PREPROCESS_PREFIXES)
@@ -260,7 +324,9 @@ include: "rules/install_doubletfinder.smk"
 include: "rules/doubletfinder.smk"
 include: "rules/cellbender.smk"
 include: "rules/cellbender2seurat.smk"
+include: "rules/cellbendercells.smk"
 include: "rules/soupx_emptydrops.smk"
+include: "rules/decontx.smk"
 include: "rules/posthocfilter_mad.smk"
 include: "rules/posthocfilter_threshold.smk"
 include: "rules/markers.smk"

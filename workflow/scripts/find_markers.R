@@ -42,7 +42,9 @@ if (n_cells_in_cluster < 3) {
   write_csv(empty_markers, file = output_path)
 } else {
   set.seed(WORKFLOW_SEED)
-  markers <- FindMarkers(seurat_obj, ident.1 = cluster_id)
+  # Markers are tested on the SCT assay's data layer (SCTransform's corrected counts, log1p), as the clusters
+  # were found on SCT. Every saved object defaults to SCT; the assay is named so that the default does not decide.
+  markers <- FindMarkers(seurat_obj, ident.1 = cluster_id, assay = "SCT")
   markers_tbl <- markers %>%
     as.data.frame() %>%
     rownames_to_column(var = "genesymbol") %>%

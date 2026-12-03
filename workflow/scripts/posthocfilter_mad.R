@@ -1,4 +1,6 @@
-args <- commandArgs(trailingOnly = TRUE)
+source("workflow/scripts/regression_utils.R")
+opts <- parse_script_args(commandArgs(trailingOnly = TRUE))
+args <- opts$positional
 seurat <- args[1]
 filtered_output <- args[2]
 nclusters_output <- args[3]
@@ -24,13 +26,15 @@ write_cluster_metadata <- function(seurat_obj, nclusters_output, cluster_ids_out
 }
 
 seurat <- readRDS(seurat)
-sce <-as.SingleCellExperiment(seurat)
-mito_genes <- grep("(?i)^mt-", rownames(sce), value = TRUE)
-qc <- perCellQCMetrics(sce, subsets = list(Mito = mito_genes))
-high_mito <- isOutlier(qc$subsets_Mito_percent, nmads=3, type="higher")
+# The outliers are cells with few RNA counts or few detected genes, so the QC metrics are computed on the raw
+# RNA counts. The input's default assay is SCT, and as.SingleCellExperiment() makes the default assay the main
+# experiment: without assay = "RNA", perCellQCMetrics() would measure SCTransform's corrected counts.
+sce <- as.SingleCellExperiment(seurat, assay = "RNA")
+# No high-mitochondrial criterion: mitochondrial genes are recognisable by name in few species.
+qc <- perCellQCMetrics(sce)
 low_umi     <- isOutlier(qc$sum, nmads = 3, type = "lower")
 low_feature <- isOutlier(qc$detected, nmads = 3, type = "lower")
-discard <- high_mito | low_umi | low_feature
+discard <- low_umi | low_feature
 cells_to_keep <- colnames(seurat)[!discard]
 rm(sce)
 gc(verbose = FALSE)
@@ -44,9 +48,14 @@ seurat_filtered <- DietSeurat(seurat_filtered, assays = "RNA", dimreducs = NULL,
 rm(seurat)
 gc(verbose = FALSE)
 
-seurat_filtered[["percent.mt"]] <- PercentageFeatureSet(seurat_filtered, pattern = "(?i)^mt-")
+# percent.mt is stored as metadata and never filtered on. It counts the mitochondrial features the upstream step
+# mapped from the sample's mt_genes list (kept in the object) or, by default, the features matching "(?i)^mt-",
+# which finds mitochondrial genes in few species, on the RNA counts; SCTransform regresses out only
+# --vars-to-regress (none by default). See regression_utils.R.
+seurat_filtered <- add_percent_mt(seurat_filtered, stored_mt_features(seurat_filtered), opts, context = "posthocfilter_mad")
 require_min_cells_for_pca(seurat_filtered, context = "posthocfilter_mad")
-seurat_filtered <- SCTransform(seurat_filtered, vars.to.regress = "percent.mt", seed.use = WORKFLOW_SEED, verbose = FALSE)
+check_regression_vars(seurat_filtered, opts, context = "posthocfilter_mad")
+seurat_filtered <- SCTransform(seurat_filtered, vars.to.regress = opts$vars_to_regress, seed.use = WORKFLOW_SEED, verbose = FALSE)
 seurat_filtered <- RunPCA(seurat_filtered, seed.use = WORKFLOW_SEED, verbose = FALSE)
 seurat_filtered <- RunUMAP(seurat_filtered, dims = 1:30, seed.use = WORKFLOW_SEED)
 seurat_filtered <- FindNeighbors(seurat_filtered, dims = 1:30)

@@ -1,4 +1,5 @@
 import copy
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,13 +20,26 @@ REQUIRED_CONFIG_KEYS = {
     "posthoc_methods",
     "min_nfeature",
     "min_ncount",
-    "max_mtdna",
 }
 ALLOWED_EMPTYDROP_METHODS = {"tenx", "emptydrops"}
-ALLOWED_DECON_METHODS = {"soupx", "cellbender_fromraw"}
+ALLOWED_DECON_METHODS = {"soupx", "cellbender_fromraw", "decontx_raw"}
 ALLOWED_DOUBLET_METHODS = {"doubletfinder", "scdblfinder"}
 ALLOWED_POSTHOC_METHODS = {"threshold", "mad"}
 ALLOWED_WORKFLOW_MODES = {"preprocess", "preprocess_and_downsample", "downsample_only"}
+ALLOWED_VARS_TO_REGRESS = {"percent.mt", "nCount_RNA", "nFeature_RNA"}
+# Every script that calls SCTransform, and so takes --vars-to-regress.
+SCTRANSFORM_SCRIPTS = [
+    "tenx2seuratrds.R",
+    "emptydrops.R",
+    "cellbender2seurat.R",
+    "soupx.R",
+    "decontx.R",
+    "doubletfinder.R",
+    "scdblfinder.R",
+    "posthocfilter_threshold.R",
+    "posthocfilter_mad.R",
+    "downsample_clusters.R",
+]
 
 
 def load_default_config(repo_root):
@@ -112,11 +126,17 @@ def test_default_config_has_required_keys_and_valid_values():
 
     assert isinstance(config["min_nfeature"], int) and config["min_nfeature"] > 0
     assert isinstance(config["min_ncount"], int) and config["min_ncount"] > 0
-    assert isinstance(config["max_mtdna"], (int, float)) and 0 <= config["max_mtdna"] <= 100
+
+    assert isinstance(config.get("cellbender_cell_calls", False), bool)
+    if config.get("cellbender_cell_calls"):
+        assert "cellbender_fromraw" in config["ambient_decon_methods"]
 
     assert config.get("preflight_mode", "skip") in {"off", "warn", "skip", "error"}
     if "preflight_min_cells" in config:
         assert isinstance(config["preflight_min_cells"], int) and config["preflight_min_cells"] > 0
+
+    # Regression is opt-in: the default config regresses nothing out.
+    assert config["vars_to_regress"] == []
 
 
 @pytest.mark.parametrize(
@@ -128,7 +148,14 @@ def test_default_config_has_required_keys_and_valid_values():
         (lambda cfg: cfg.update({"ambient_decon_methods": []}), "ambient_decon_methods must be a non-empty list", True),
         (lambda cfg: cfg.update({"workflow_seed": "12345"}), "workflow_seed must be an integer", True),
         (lambda cfg: cfg.update({"min_nfeature": 0}), "min_nfeature must be a positive integer", True),
-        (lambda cfg: cfg.update({"max_mtdna": 101}), "max_mtdna must be a number between 0 and 100", True),
+        (lambda cfg: cfg.update({"max_mtdna": 5}), "max_mtdna is no longer supported", True),
+        (lambda cfg: cfg.update({"max_mtdna": 5}), "to regress it out in SCTransform, add percent.mt to vars_to_regress", True),
+        (lambda cfg: cfg.update({"vars_to_regress": "percent.mt"}), "vars_to_regress must be a list", True),
+        (lambda cfg: cfg.update({"vars_to_regress": None}), "vars_to_regress must be a list", True),
+        (lambda cfg: cfg.update({"vars_to_regress": ["percent.mito"]}), "vars_to_regress contains invalid value(s): percent.mito", True),
+        (lambda cfg: cfg.update({"vars_to_regress": ["percent.mt", "percent.mt"]}), "vars_to_regress contains duplicate value(s): percent.mt", True),
+        (lambda cfg: cfg.update({"vars_to_regress": ["nCount_RNA", 3]}), "vars_to_regress contains a non-string or empty value", True),
+        (lambda cfg: cfg.update({"workflow_mode": "downsample_only", "vars_to_regress": ["S.Score"]}), "vars_to_regress contains invalid value(s): S.Score", True),
         (lambda cfg: cfg.update({"resultsDir": ""}), "resultsDir must be a non-empty string", False),
         (lambda cfg: cfg.update({"workflow_mode": "bad_mode"}), "workflow_mode must be one of", True),
         (lambda cfg: cfg.update({"workflow_mode": "downsample_only", "downsampleRate": 1.5}), "downsampleRate must be > 0 and <= 1", True),
@@ -137,6 +164,8 @@ def test_default_config_has_required_keys_and_valid_values():
         (lambda cfg: cfg.update({"cellbender_learning_rate": 0}), "cellbender_learning_rate must be a positive number", True),
         (lambda cfg: cfg.update({"cellbender_learning_rate": "fast"}), "cellbender_learning_rate must be a positive number", True),
         (lambda cfg: cfg.update({"cellbender_adaptive_rerun": "yes"}), "cellbender_adaptive_rerun must be a boolean", True),
+        (lambda cfg: cfg.update({"cellbender_cell_calls": "yes"}), "cellbender_cell_calls must be a boolean", True),
+        (lambda cfg: cfg.update({"ambient_decon_methods": ["soupx"], "cellbender_cell_calls": True}), "cellbender_cell_calls needs cellbender_fromraw", True),
     ],
 )
 def test_invalid_config_fails_early_with_clear_message(tmp_path, mutate, expected_message, override_results_dir):
@@ -166,6 +195,52 @@ def run_variant_dry_run(tmp_path, **overrides):
     return output, results_dir
 
 
+def script_commands(output, script):
+    """The dry-run shell command lines (-p) that run workflow/scripts/<script>."""
+    return [line for line in output.splitlines() if f"Rscript workflow/scripts/{script} " in line]
+
+
+def test_default_config_passes_no_regression_to_every_sctransform_script(tmp_path):
+    output, _ = run_variant_dry_run(tmp_path, posthoc_methods=["threshold", "mad"])
+
+    for script in SCTRANSFORM_SCRIPTS:
+        commands = script_commands(output, script)
+        assert commands, f"no dry-run command runs {script}"
+        for command in commands:
+            # An empty value: SCTransform gets vars.to.regress = NULL, its default.
+            assert "--vars-to-regress= " in command, command
+            # Without an mt_genes column every sample uses the "(?i)^mt-" pattern.
+            assert "--mt-genes= " in command or "--mt-genes" not in command, command
+
+
+def test_vars_to_regress_reaches_every_sctransform_script(tmp_path):
+    output, _ = run_variant_dry_run(
+        tmp_path, vars_to_regress=["nCount_RNA", "nFeature_RNA"], posthoc_methods=["threshold", "mad"]
+    )
+
+    for script in SCTRANSFORM_SCRIPTS:
+        commands = script_commands(output, script)
+        assert commands, f"no dry-run command runs {script}"
+        for command in commands:
+            assert "--vars-to-regress=nCount_RNA,nFeature_RNA " in command, command
+
+
+def test_percent_mt_regression_needs_a_mitochondrial_feature_in_every_sample(tmp_path):
+    # The test data's genes include none named "mt-...", and the test sample has no mt_genes list.
+    repo_root = Path(__file__).resolve().parents[1]
+    config = baseline_test_config(repo_root)
+    config["vars_to_regress"] = ["percent.mt"]
+    config_file = write_config(tmp_path / "regress_mt.yaml", config)
+
+    result = run_snakemake(repo_root, config_file, results_dir_path(tmp_path), "-np")
+    output = combined_output(result)
+
+    assert result.returncode != 0
+    assert "[mt_genes] mitochondrial-gene problem(s)" in output
+    assert "test: percent.mt is in vars_to_regress, but no feature name in" in output
+    assert "sample sheet's mt_genes column" in output
+
+
 def test_posthoc_method_variant_changes_rule_all_targets(tmp_path):
     output, results_dir = run_variant_dry_run(tmp_path, posthoc_methods=["threshold"])
 
@@ -184,11 +259,30 @@ def test_doublet_method_variant_changes_rule_all_targets(tmp_path):
 
 
 def test_decon_method_variant_can_exclude_cellbender_targets(tmp_path):
-    output, results_dir = run_variant_dry_run(tmp_path, ambient_decon_methods=["soupx"])
+    output, results_dir = run_variant_dry_run(
+        tmp_path, ambient_decon_methods=["soupx"], cellbender_cell_calls=False
+    )
 
     assert str(results_dir / "soupx" / "seurat_soupx_tenx_test_markergenes.csv") in output
     assert str(results_dir / "soupx" / "seurat_soupx_emptydrops_test_markergenes.csv") in output
     assert "cellbender" not in output
+
+
+def test_cellbender_cell_calls_variant_adds_a_cell_calling_stage_object(tmp_path):
+    output, results_dir = run_variant_dry_run(tmp_path, cellbender_cell_calls=True)
+
+    assert str(results_dir / "cellbendercells" / "filtered_seurat_cellbendercells_test_markergenes.csv") in output
+    assert "filtered_seurat_cellbendercells_test_clusterdownsampling.tsv" in output
+    # A cell-calling-stage object only: no decontamination, doublet or post-hoc object is built from it.
+    rds_paths = set(re.findall(r"\S*cellbendercells\S*\.rds", output))
+    assert rds_paths == {str(results_dir / "cellbendercells" / "filtered_seurat_cellbendercells_test.rds")}
+
+
+def test_cellbender_cell_calls_can_be_turned_off(tmp_path):
+    output, results_dir = run_variant_dry_run(tmp_path, cellbender_cell_calls=False)
+
+    assert str(results_dir / "cellbender_fromraw" / "seurat_cellbender_fromraw_test_markergenes.csv") in output
+    assert "cellbendercells" not in output
 
 
 def test_emptydrop_method_variant_excludes_emptydrops_specific_targets(tmp_path):

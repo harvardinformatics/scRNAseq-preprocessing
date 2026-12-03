@@ -7,7 +7,9 @@
 # doublet_removal_method), which does not materialize a full distance matrix and scales far
 # better. Memory for this rule is provisioned by input size in workflow/rules/doubletfinder.smk.
 
-args <- commandArgs(trailingOnly = TRUE)
+source("workflow/scripts/regression_utils.R")
+opts <- parse_script_args(commandArgs(trailingOnly = TRUE))
+args <- opts$positional
 seurat <- args[1]
 output <- args[2]
 nclusters_output <- args[3]
@@ -33,6 +35,10 @@ write_cluster_metadata <- function(seurat_obj, nclusters_output, cluster_ids_out
 
 seurat <- readRDS(seurat)
 
+# DoubletFinder reads the raw RNA counts itself, whatever the object's default assay (SCT, which the input's
+# SCTransform set): paramSweep() and doubletFinder() (2.0.6) take LayerData(seu, assay = "RNA", layer = "counts"),
+# add artificial doublets (the mean of two random cells' counts) and, with sct = TRUE, run their own SCTransform
+# and PCA on those merged counts. Of the input's SCT-based results only seurat_clusters is used (modelHomotypic).
 set.seed(WORKFLOW_SEED)
 sweep.res.list <- paramSweep(seurat, PCs = 1:10, sct = TRUE)
 sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE)
@@ -57,8 +63,14 @@ seurat_singlets <- subset(seurat, cells = rownames(seurat@meta.data)[seurat@meta
 rm(seurat)
 gc()
 
-seurat_singlets[["percent.mt"]] <- PercentageFeatureSet(seurat_singlets, pattern = "(?i)^mt-")
-seurat_singlets <- SCTransform(seurat_singlets, vars.to.regress = "percent.mt", seed.use = WORKFLOW_SEED, verbose = FALSE)
+# percent.mt is stored as metadata and never filtered on. It is computed on the RNA counts, although this
+# object's default assay is the input's SCT assay, from the mitochondrial features the upstream step mapped from
+# the sample's mt_genes list (kept in the object) or, by default, the features matching "(?i)^mt-", which finds
+# mitochondrial genes in few species. SCTransform regresses out only --vars-to-regress (none by default). See
+# regression_utils.R.
+seurat_singlets <- add_percent_mt(seurat_singlets, stored_mt_features(seurat_singlets), opts, context = "doubletfinder")
+check_regression_vars(seurat_singlets, opts, context = "doubletfinder")
+seurat_singlets <- SCTransform(seurat_singlets, vars.to.regress = opts$vars_to_regress, seed.use = WORKFLOW_SEED, verbose = FALSE)
 require_min_cells_for_pca(seurat_singlets, context = "doubletfinder")
 seurat_singlets <- RunPCA(seurat_singlets, seed.use = WORKFLOW_SEED, verbose = FALSE)
 seurat_singlets <- RunUMAP(seurat_singlets, dims = 1:30, seed.use = WORKFLOW_SEED)
